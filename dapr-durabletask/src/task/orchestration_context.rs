@@ -180,6 +180,13 @@ pub(crate) struct OrchestrationContextInner {
     /// Number of detached workflows spawned with a default instance ID in
     /// this execution; suffixes the next default ID.
     pub(crate) default_detached_workflow_counter: u32,
+    /// Instance IDs of the detached workflows already spawned according to
+    /// past history, in order. The Nth spawn call of an execution returns the
+    /// Nth recorded ID, so a replay under a different instance ID (a rerun)
+    /// keeps referring to the instance that actually exists.
+    pub(crate) recorded_detached_ids: Vec<String>,
+    /// Number of detached spawn calls made so far in this execution.
+    pub(crate) detached_call_index: usize,
 }
 
 impl OrchestrationContextInner {
@@ -495,6 +502,8 @@ impl OrchestrationContext {
                 history_len: 0,
                 propagated_history: None,
                 default_detached_workflow_counter: 0,
+                recorded_detached_ids: Vec::new(),
+                detached_call_index: 0,
             })),
         }
     }
@@ -932,6 +941,12 @@ impl OrchestrationContext {
     /// [`DetachedWorkflowOptions::with_raw_input`] is set (a unit or `None`
     /// input sends no input).
     ///
+    /// On replay, the Nth call returns the instance ID that history recorded
+    /// for the Nth detached spawn, overriding both the default ID and
+    /// [`DetachedWorkflowOptions::with_instance_id`]. A rerun of the caller
+    /// (which runs under a new instance ID) therefore keeps pointing at the
+    /// already spawned instance instead of spawning a second one.
+    ///
     /// # Errors
     ///
     /// Nothing is scheduled (and the default-ID counter does not advance)
@@ -963,7 +978,7 @@ impl OrchestrationContext {
         };
 
         let mut inner = lock_inner(&self.inner);
-        let instance_id = match options.instance_id {
+        let mut instance_id = match options.instance_id {
             Some(id) => id,
             None => {
                 let id = format!(
@@ -974,6 +989,12 @@ impl OrchestrationContext {
                 id
             }
         };
+        // On replay the spawn at this position already happened: return the
+        // recorded ID, which differs from the computed one after a rerun.
+        if let Some(recorded) = inner.recorded_detached_ids.get(inner.detached_call_index) {
+            instance_id = recorded.clone();
+        }
+        inner.detached_call_index += 1;
         tracing::debug!(
             workflow = %name,
             detached_instance_id = %instance_id,

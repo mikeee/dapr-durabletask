@@ -52,6 +52,7 @@ fn make_execution_started(name: &str, input: Option<String>) -> proto::HistoryEv
             parent_trace_context: None,
             workflow_span_id: None,
             tags: Default::default(),
+            ..Default::default()
         })),
     }
 }
@@ -4299,6 +4300,7 @@ mod task_executor {
                 parent_trace_context: None,
                 workflow_span_id: None,
                 tags: Default::default(),
+                ..Default::default()
             }),
         )
     }
@@ -6544,6 +6546,7 @@ mod task_executor {
             EventType::DetachedWorkflowInstanceCreated(
                 proto::DetachedWorkflowInstanceCreatedEvent {
                     instance_id: instance_id.to_string(),
+                    ..Default::default()
                 },
             ),
         )
@@ -6800,22 +6803,116 @@ mod task_executor {
     }
 
     #[tokio::test]
-    async fn test_on_detached_workflow_created_instance_id_mismatch_errors() {
-        // Go: scheduling "spawned-new" but replaying a
-        // DetachedWorkflowInstanceCreated for "spawned-old" at the same id is a
-        // non-determinism error mentioning both ids; the action is not retired.
-        // Observable here: the workflow fails with that error and the spawn is
-        // not dispatched (a failed replay discards every other action).
-        let orch = spawn_then_block("spawned-new");
+    async fn test_schedule_new_workflow_replay_returns_recorded_ids() {
+        // Go: a rerun replays the original history under a new instance ID.
+        // The Nth spawn call returns the Nth recorded instance ID (overriding
+        // the default and an explicit ID) and its action is retired; a call
+        // past the recorded ones gets a fresh default ID and is dispatched.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let orch: OrchestratorFn = Arc::new(move |ctx| {
+            let sink = sink.clone();
+            Box::pin(async move {
+                let ids = vec![
+                    ctx.schedule_new_detached_workflow(
+                        "dummyWorkflow",
+                        (),
+                        DetachedWorkflowOptions::new(),
+                    )?,
+                    ctx.schedule_new_detached_workflow(
+                        "dummyWorkflow",
+                        (),
+                        DetachedWorkflowOptions::new().with_instance_id("explicit-new"),
+                    )?,
+                    ctx.schedule_new_detached_workflow(
+                        "dummyWorkflow",
+                        (),
+                        DetachedWorkflowOptions::new(),
+                    )?,
+                ];
+                *sink.lock().unwrap() = ids;
+                ctx.call_activity("after", ()).await?;
+                Ok(None)
+            })
+        });
+        let resp = run(
+            &orch,
+            "rerun-id",
+            vec![
+                workflow_started(now()),
+                execution_started("wf", "rerun-id"),
+                detached_created(0, "original-0"),
+                detached_created(1, "explicit-original"),
+            ],
+            vec![workflow_started(now())],
+        )
+        .await;
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["original-0", "explicit-original", "rerun-id-1"]
+        );
+        assert!(
+            complete_action(&resp.actions).is_none(),
+            "{:?}",
+            resp.actions
+        );
+        let spawned: Vec<_> = resp
+            .actions
+            .iter()
+            .filter_map(get_detached)
+            .map(|dw| dw.instance_id.as_str())
+            .collect();
+        assert_eq!(spawned, ["rerun-id-1"]);
+    }
+
+    #[tokio::test]
+    async fn test_on_detached_workflow_created_name_mismatch_errors() {
+        // The replayed call returns the recorded instance ID, so only the
+        // recorded workflow name reveals that the code now makes a different
+        // call at this position.
+        let orch = spawn_then_block("spawned");
+        let mut created = detached_created(0, "spawned");
+        if let Some(EventType::DetachedWorkflowInstanceCreated(e)) = &mut created.event_type {
+            e.name = "otherWorkflow".to_string();
+        }
         let resp = run(
             &orch,
             "test-id",
             vec![
                 workflow_started(now()),
                 execution_started("wf", "test-id"),
-                detached_created(0, "spawned-old"),
+                created,
             ],
             vec![workflow_started(now())],
+        )
+        .await;
+
+        let complete = complete_action(&resp.actions).expect("workflow must fail");
+        let fd = complete.failure_details.as_ref().expect("failure details");
+        assert_eq!(fd.error_type, "NonDeterminismError");
+        assert!(
+            fd.error_message.contains("otherWorkflow"),
+            "{}",
+            fd.error_message
+        );
+    }
+
+    #[tokio::test]
+    async fn test_on_detached_workflow_created_instance_id_mismatch_errors() {
+        // Go: scheduling "spawned-new" but receiving a
+        // DetachedWorkflowInstanceCreated for "spawned-old" at the same id is a
+        // non-determinism error mentioning both ids; the action is not retired.
+        // The event arrives in new events: one in past events would make the
+        // call return "spawned-old" instead.
+        // Observable here: the workflow fails with that error and the spawn is
+        // not dispatched (a failed replay discards every other action).
+        let orch = spawn_then_block("spawned-new");
+        let resp = run(
+            &orch,
+            "test-id",
+            vec![workflow_started(now()), execution_started("wf", "test-id")],
+            vec![workflow_started(now()), detached_created(0, "spawned-old")],
         )
         .await;
 
@@ -6859,6 +6956,7 @@ mod task_executor {
                 EventType::DetachedWorkflowInstanceCreated(
                     proto::DetachedWorkflowInstanceCreatedEvent {
                         instance_id: "spawned-mismatch".to_string(),
+                        ..Default::default()
                     },
                 ),
             ),

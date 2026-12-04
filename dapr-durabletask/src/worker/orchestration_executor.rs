@@ -160,6 +160,15 @@ impl OrchestrationExecutor {
                     }
                 }
             }
+            inner.recorded_detached_ids = old_events
+                .iter()
+                .filter_map(|event| match &event.event_type {
+                    Some(EventType::DetachedWorkflowInstanceCreated(e)) => {
+                        Some(e.instance_id.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
             // Stash the propagated history (if any) before running the function so
             // that ctx.propagated_history() is available during user code.
             inner.propagated_history = propagated_history.map(std::sync::Arc::new);
@@ -647,6 +656,27 @@ impl OrchestrationExecutor {
             }
             _ => scheduled_name == Some(name),
         };
+        // A replayed detached spawn always matches on instance ID, because the
+        // call returned the recorded one. The recorded workflow name (empty in
+        // histories written before it was recorded) still tells a changed call
+        // apart.
+        if let (
+            true,
+            Some(WorkflowActionType::CreateDetachedWorkflow(a)),
+            Some(EventType::DetachedWorkflowInstanceCreated(e)),
+        ) = (matches, pending, &event.event_type)
+            && !e.name.is_empty()
+            && a.name != e.name
+        {
+            return Err(FailureDetails {
+                message: format!(
+                    "a previous execution called ScheduleNewDetachedWorkflow for workflow '{}' with instance ID '{name}' and sequence number {id} at this point in the workflow logic, but the current execution scheduled workflow '{}'",
+                    e.name, a.name
+                ),
+                error_type: "NonDeterminismError".to_string(),
+                stack_trace: None,
+            });
+        }
         if matches {
             inner.pending_actions.remove(&id);
             inner.retired_actions.insert(id, kind);
@@ -944,6 +974,8 @@ mod tests {
                 parent_trace_context: None,
                 workflow_span_id: None,
                 tags: Default::default(),
+                ordering: None,
+                priority: None,
             })),
         }
     }

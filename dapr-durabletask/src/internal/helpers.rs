@@ -85,6 +85,8 @@ pub fn new_execution_started_event(
         parent_trace_context,
         workflow_span_id: None,
         tags: Default::default(),
+        ordering: None,
+        priority: None,
     }));
     event
 }
