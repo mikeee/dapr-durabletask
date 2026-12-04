@@ -6866,6 +6866,79 @@ mod task_executor {
         assert_eq!(spawned, ["rerun-id-1"]);
     }
 
+    /// Runs two default-ID spawns then blocks, returning the IDs the calls
+    /// returned and the response.
+    async fn two_spawns(
+        instance_id: &str,
+        old_events: Vec<proto::HistoryEvent>,
+    ) -> (Vec<String>, proto::WorkflowResponse) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let orch: OrchestratorFn = Arc::new(move |ctx| {
+            let sink = sink.clone();
+            Box::pin(async move {
+                let ids = vec![
+                    ctx.schedule_new_detached_workflow(
+                        "dummyWorkflow",
+                        (),
+                        DetachedWorkflowOptions::new(),
+                    )?,
+                    ctx.schedule_new_detached_workflow(
+                        "dummyWorkflow",
+                        (),
+                        DetachedWorkflowOptions::new(),
+                    )?,
+                ];
+                *sink.lock().unwrap() = ids;
+                std::future::pending::<()>().await;
+                Ok(None)
+            })
+        });
+        let mut events = vec![
+            workflow_started(now()),
+            execution_started("wf", instance_id),
+        ];
+        events.extend(old_events);
+        let resp = run(&orch, instance_id, events, vec![workflow_started(now())]).await;
+        let ids = seen.lock().unwrap().clone();
+        (ids, resp)
+    }
+
+    #[tokio::test]
+    async fn test_schedule_new_workflow_replay_ignores_duplicate_event_id() {
+        // A duplicate scheduling event stands for the same call as the first.
+        let (ids, resp) = two_spawns(
+            "rerun-id",
+            vec![
+                detached_created(0, "original-0"),
+                detached_created(0, "original-0"),
+                detached_created(1, "original-1"),
+            ],
+        )
+        .await;
+        assert_eq!(ids, ["original-0", "original-1"]);
+        assert!(
+            complete_action(&resp.actions).is_none(),
+            "{:?}",
+            resp.actions
+        );
+    }
+
+    #[tokio::test]
+    async fn test_schedule_new_workflow_replay_with_missing_earlier_spawn() {
+        // The first spawn's dispatch failed, so only the second one was
+        // recorded. The first call stays a new spawn.
+        let (ids, resp) = two_spawns("test-id", vec![detached_created(1, "test-id-1")]).await;
+        assert_eq!(ids, ["test-id-0", "test-id-1"]);
+        let spawned: Vec<_> = resp
+            .actions
+            .iter()
+            .filter_map(get_detached)
+            .map(|dw| dw.instance_id.as_str())
+            .collect();
+        assert_eq!(spawned, ["test-id-0"]);
+    }
+
     #[tokio::test]
     async fn test_on_detached_workflow_created_name_mismatch_errors() {
         // The replayed call returns the recorded instance ID, so only the

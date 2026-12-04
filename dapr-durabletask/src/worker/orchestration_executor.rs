@@ -160,15 +160,19 @@ impl OrchestrationExecutor {
                     }
                 }
             }
-            inner.recorded_detached_ids = old_events
-                .iter()
-                .filter_map(|event| match &event.event_type {
-                    Some(EventType::DetachedWorkflowInstanceCreated(e)) => {
-                        Some(e.instance_id.clone())
-                    }
-                    _ => None,
-                })
-                .collect();
+            // A repeated event ID is a duplicate scheduling event, which
+            // retire_action ignores: only the first one stands for a call.
+            let mut recorded_detached: Vec<(i32, String)> = Vec::new();
+            for event in old_events {
+                if let Some(EventType::DetachedWorkflowInstanceCreated(e)) = &event.event_type
+                    && recorded_detached
+                        .last()
+                        .is_none_or(|(id, _)| *id < event.event_id)
+                {
+                    recorded_detached.push((event.event_id, e.instance_id.clone()));
+                }
+            }
+            inner.recorded_detached = recorded_detached;
             // Stash the propagated history (if any) before running the function so
             // that ctx.propagated_history() is available during user code.
             inner.propagated_history = propagated_history.map(std::sync::Arc::new);
