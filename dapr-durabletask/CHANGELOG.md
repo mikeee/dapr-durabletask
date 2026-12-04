@@ -5,6 +5,52 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). While the
 crate is `0.0.x`, any release may contain breaking changes; they are listed
 first under **⚠️ Breaking changes** in each release.
 
+## [Unreleased]
+
+### Added
+
+- **TLS for `https://` addresses:** `TaskHubGrpcWorker` and
+  `TaskHubGrpcClient` (without `ClientOptions::tls`) connect to an `https://`
+  sidecar address over TLS, verifying the server certificate against the
+  system root CA store (`SSL_CERT_FILE` and `SSL_CERT_DIR` override it) and
+  the host name. Previously the worker could not connect to an `https://`
+  address. Plain `http://` addresses are unchanged.
+- `TaskHubGrpcWorker::from_endpoint` and `from_endpoint_with_options` connect
+  the worker through a caller-built `tonic::transport::Endpoint`, for example
+  one with its own TLS settings.
+- `ClientOptions::with_api_token` and `WorkerOptions::with_api_token` (field
+  `api_token`) send a Dapr API token as the `dapr-api-token` metadata of
+  every request. Dapr rejects requests without it when the sidecar has
+  `DAPR_API_TOKEN` set. `Debug` output of both option structs never shows
+  the token, and the header is always marked sensitive, so request and
+  header `Debug` output (for example h2 trace logs) does not show it either.
+
+### Fixed
+
+- `Debug` on `TlsConfig` (and so on `ClientOptions`) printed the client
+  private key as a byte list. It now prints `[REDACTED]` for the key and the
+  size in bytes for the CA and client certificates.
+- `TlsConfig` without a CA certificate now uses the system root CA store, as
+  documented. It previously trusted no certificate.
+- The connect timeout now covers the TLS handshake, not only the TCP
+  connection. `ClientOptions::connect_timeout` applies to the whole connect,
+  and the new `WorkerOptions::connect_timeout` (default 20 seconds) bounds
+  each worker connect attempt. A timeout set on an `Endpoint` passed to
+  `from_endpoint` takes precedence. A server that accepted the connection and
+  never answered the handshake used to block the worker for good.
+- Cancelling the worker's shutdown token now interrupts a connect attempt.
+- Connection errors include their cause, for example
+  `Connection failed: TLS configuration failed: transport error: no native
+  certs found` on a host without a root CA bundle, in place of a bare
+  `transport error`.
+
+### Dependencies
+
+- tonic's TLS uses the rustls aws-lc-rs provider (`tls-aws-lc`) instead of
+  ring (`tls-ring`), and enables `tls-native-roots`. aws-lc-rs offers the
+  hybrid post-quantum key exchange X25519MLKEM768. Building aws-lc-sys needs
+  a C compiler, and cmake on some targets.
+
 ## [0.0.5]
 
 ### Added

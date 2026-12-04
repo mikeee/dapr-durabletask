@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use tonic::metadata::AsciiMetadataValue;
 
 use crate::api::{DurableTaskError, Result};
 use crate::internal;
@@ -25,7 +26,7 @@ use crate::proto;
 ///     );
 /// let opts = ClientOptions::new().with_tls(tls);
 /// ```
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct TlsConfig {
     /// PEM-encoded CA certificate to use for server certificate verification.
     /// If `None`, the system root CA store is used.
@@ -43,6 +44,31 @@ pub struct TlsConfig {
     /// Override the domain name used for TLS verification.
     /// Useful when the server's certificate CN differs from the host address.
     pub domain_name: Option<String>,
+}
+
+// Not derived: the private key must never be printed. The certificates are
+// public, but as byte lists they are unreadable, so only their size is shown.
+impl std::fmt::Debug for TlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            ca_cert_pem,
+            client_cert_pem,
+            client_key_pem,
+            skip_verify,
+            domain_name,
+        } = self;
+        let size = |pem: &Option<Vec<u8>>| pem.as_ref().map(|pem| format!("{} bytes", pem.len()));
+        f.debug_struct("TlsConfig")
+            .field("ca_cert_pem", &size(ca_cert_pem))
+            .field("client_cert_pem", &size(client_cert_pem))
+            .field(
+                "client_key_pem",
+                &client_key_pem.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("skip_verify", skip_verify)
+            .field("domain_name", domain_name)
+            .finish()
+    }
 }
 
 impl TlsConfig {
@@ -93,7 +119,7 @@ impl TlsConfig {
 ///     .with_connect_timeout(Duration::from_secs(5))
 ///     .with_max_grpc_message_size(16 * 1024 * 1024);
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClientOptions {
     /// Maximum JSON payload size in bytes for deserialisation.
     pub max_json_payload_size: usize,
@@ -102,11 +128,15 @@ pub struct ClientOptions {
     /// names, instance IDs, and event names.
     pub max_identifier_length: usize,
 
-    /// TLS configuration. When `None` the connection is plaintext.
+    /// TLS configuration. When `None`, an `https://` address uses TLS with the
+    /// system root CA store and any other address is plaintext.
     pub tls: Option<TlsConfig>,
 
-    /// Timeout for establishing the initial TCP connection to the sidecar.
+    /// Timeout for connecting to the sidecar, including the TLS handshake.
     pub connect_timeout: Option<Duration>,
+
+    /// Dapr API token, sent as the `dapr-api-token` metadata of every request.
+    pub api_token: Option<AsciiMetadataValue>,
 
     /// Maximum size in bytes for inbound gRPC messages.
     /// Defaults to tonic's built-in 4 MiB limit when not set.
@@ -120,6 +150,33 @@ pub struct ClientOptions {
     pub keepalive_timeout: Option<Duration>,
 }
 
+// Not derived: the API token must never be printed, whether or not it was
+// marked sensitive.
+impl std::fmt::Debug for ClientOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            max_json_payload_size,
+            max_identifier_length,
+            tls,
+            connect_timeout,
+            api_token,
+            max_grpc_message_size,
+            keepalive_interval,
+            keepalive_timeout,
+        } = self;
+        f.debug_struct("ClientOptions")
+            .field("max_json_payload_size", max_json_payload_size)
+            .field("max_identifier_length", max_identifier_length)
+            .field("tls", tls)
+            .field("connect_timeout", connect_timeout)
+            .field("api_token", &api_token.as_ref().map(|_| "[REDACTED]"))
+            .field("max_grpc_message_size", max_grpc_message_size)
+            .field("keepalive_interval", keepalive_interval)
+            .field("keepalive_timeout", keepalive_timeout)
+            .finish()
+    }
+}
+
 impl Default for ClientOptions {
     fn default() -> Self {
         Self {
@@ -127,6 +184,7 @@ impl Default for ClientOptions {
             max_identifier_length: 1_024,
             tls: None,
             connect_timeout: None,
+            api_token: None,
             max_grpc_message_size: None,
             keepalive_interval: None,
             keepalive_timeout: None,
@@ -159,9 +217,17 @@ impl ClientOptions {
         self
     }
 
-    /// Set the timeout for the initial TCP connection.
+    /// Set the timeout for connecting, including the TLS handshake.
     pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = Some(timeout);
+        self
+    }
+
+    /// Send `token` as the `dapr-api-token` metadata of every request.
+    /// `Debug` output of the options never shows it.
+    pub fn with_api_token(mut self, mut token: AsciiMetadataValue) -> Self {
+        token.set_sensitive(true);
+        self.api_token = Some(token);
         self
     }
 
@@ -716,6 +782,52 @@ impl ListInstanceIdsOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The key is generated here; `Debug` must not show it as text or as the
+    // byte list a derived impl would print.
+    #[test]
+    fn debug_never_shows_the_client_key() {
+        let key = rcgen::KeyPair::generate().unwrap().serialize_pem();
+        let key_line = key.lines().nth(1).unwrap();
+        let tls = TlsConfig::new().with_client_cert_pem(b"cert".to_vec(), key.clone().into());
+        let options = ClientOptions::new().with_tls(tls.clone());
+        // WorkerOptions holds no TLS settings; it is here so that a key
+        // added to it later is caught.
+        let worker = crate::worker::WorkerOptions::new();
+
+        for debug in [
+            format!("{tls:?}"),
+            format!("{tls:#?}"),
+            format!("{options:?}"),
+            format!("{options:#?}"),
+            format!("{worker:?}"),
+        ] {
+            assert!(!debug.contains(key_line), "{debug}");
+            assert!(!debug.contains(&format!("{:?}", key_line.as_bytes())));
+            let listed = format!("{:?}", key.as_bytes());
+            assert!(!debug.contains(listed.trim_matches(['[', ']'])));
+        }
+        let debug = format!("{options:?}");
+        assert!(
+            debug.contains("client_key_pem: Some(\"[REDACTED]\")"),
+            "{debug}"
+        );
+        assert!(
+            debug.contains("client_cert_pem: Some(\"4 bytes\")"),
+            "{debug}"
+        );
+    }
+
+    #[test]
+    fn debug_never_shows_the_api_token() {
+        let mut options = ClientOptions::new().with_api_token("secret-a".parse().unwrap());
+        assert!(!format!("{options:?}").contains("secret-a"));
+        // Set on the field, so the builder did not mark it sensitive.
+        options.api_token = Some("secret-b".parse().unwrap());
+        let debug = format!("{options:?}");
+        assert!(!debug.contains("secret-b"), "{debug}");
+        assert!(debug.contains("api_token: Some(\"[REDACTED]\")"), "{debug}");
+    }
 
     #[test]
     fn rerun_request_carries_every_option() {

@@ -6,15 +6,14 @@ use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
-use tonic::transport::Channel;
+use tonic::transport::{Channel, Endpoint};
 
 use tokio::sync::Semaphore;
 
 use crate::api::DurableTaskError;
-use crate::internal::validate_identifier;
+use crate::internal::{SidecarClient, validate_identifier};
 use crate::proto;
 use crate::proto::history_event::EventType;
-use crate::proto::task_hub_sidecar_service_client::TaskHubSidecarServiceClient;
 use crate::proto::work_item::Request;
 
 use super::activity_executor::ActivityExecutor;
@@ -51,15 +50,19 @@ use super::registry::{OrchestratorResolution, Registry};
 /// ```
 pub struct TaskHubGrpcWorker {
     host_address: String,
+    endpoint: Option<Endpoint>,
     registry: Arc<Registry>,
     options: Arc<WorkerOptions>,
 }
 
 impl TaskHubGrpcWorker {
     /// Create a new worker that will connect to the given sidecar address.
+    ///
+    /// An `https://` address uses TLS with the system root CA store.
     pub fn new(host_address: &str) -> Self {
         Self {
             host_address: host_address.to_string(),
+            endpoint: None,
             registry: Arc::new(Registry::new()),
             options: Arc::new(WorkerOptions::default()),
         }
@@ -69,6 +72,23 @@ impl TaskHubGrpcWorker {
     pub fn with_options(host_address: &str, options: WorkerOptions) -> Self {
         Self {
             host_address: host_address.to_string(),
+            endpoint: None,
+            registry: Arc::new(Registry::new()),
+            options: Arc::new(options),
+        }
+    }
+
+    /// Create a new worker that connects through an existing tonic
+    /// [`Endpoint`], for example one with its own TLS configuration.
+    pub fn from_endpoint(endpoint: Endpoint) -> Self {
+        Self::from_endpoint_with_options(endpoint, WorkerOptions::default())
+    }
+
+    /// Create a new worker from an existing tonic [`Endpoint`] with custom options.
+    pub fn from_endpoint_with_options(endpoint: Endpoint, options: WorkerOptions) -> Self {
+        Self {
+            host_address: endpoint.uri().to_string(),
+            endpoint: Some(endpoint),
             registry: Arc::new(Registry::new()),
             options: Arc::new(options),
         }
@@ -143,12 +163,21 @@ impl TaskHubGrpcWorker {
 
             tracing::info!(address = %self.host_address, "Worker connecting to sidecar");
 
-            match Self::connect(&self.host_address).await {
+            let connected = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {
+                    tracing::info!("Worker shutdown while connecting");
+                    return Ok(());
+                }
+                connected = self.connect() => connected,
+            };
+            match connected {
                 Ok(channel) => {
                     tracing::info!(address = %self.host_address, "Worker connected, starting work loop");
                     backoff.reset();
 
-                    let mut client = TaskHubSidecarServiceClient::new(channel);
+                    let mut client =
+                        crate::internal::sidecar_client(channel, self.options.api_token.clone());
 
                     match Self::run_work_loop(
                         &mut client,
@@ -207,20 +236,19 @@ impl TaskHubGrpcWorker {
         }
     }
 
-    async fn connect(address: &str) -> crate::api::Result<Channel> {
-        const USER_AGENT: &str = concat!("dapr-durabletask/rust/", env!("CARGO_PKG_VERSION"));
-
-        Channel::from_shared(address.to_string())
-            .map_err(|e| DurableTaskError::InvalidAddress(format!("Invalid address: {e}")))?
-            .user_agent(USER_AGENT)
-            .map_err(|e| DurableTaskError::InvalidAddress(format!("Invalid user agent: {e}")))?
-            .connect()
-            .await
-            .map_err(|e| DurableTaskError::ConnectionFailed(format!("Connection failed: {e}")))
+    async fn connect(&self) -> crate::api::Result<Channel> {
+        let endpoint = match &self.endpoint {
+            Some(endpoint) => endpoint.clone(),
+            None => crate::internal::endpoint(&self.host_address, None)?,
+        };
+        let timeout = endpoint
+            .get_connect_timeout()
+            .or(self.options.connect_timeout);
+        crate::internal::connect(endpoint, timeout).await
     }
 
     async fn run_work_loop(
-        client: &mut TaskHubSidecarServiceClient<Channel>,
+        client: &mut SidecarClient,
         registry: &Arc<Registry>,
         options: &Arc<WorkerOptions>,
         history_cache: &Arc<WorkflowHistoryCache>,
@@ -333,7 +361,7 @@ impl TaskHubGrpcWorker {
     /// Validate and dispatch a single work item into the `JoinSet`.
     async fn dispatch_work_item(
         work_item: proto::WorkItem,
-        client: TaskHubSidecarServiceClient<Channel>,
+        client: SidecarClient,
         ctx: &DispatchContext<'_>,
         tasks: &mut JoinSet<()>,
     ) -> crate::api::Result<()> {
@@ -781,7 +809,7 @@ fn work_items_request(options: &WorkerOptions) -> proto::GetWorkItemsRequest {
 
 /// Fetch an instance's full committed history from the sidecar.
 async fn fetch_instance_history(
-    mut client: TaskHubSidecarServiceClient<Channel>,
+    mut client: SidecarClient,
     instance_id: String,
 ) -> crate::api::Result<Vec<proto::HistoryEvent>> {
     let response = client
@@ -1190,6 +1218,8 @@ mod tests {
     use tokio::sync::{mpsc, oneshot};
     use tokio::time::timeout;
 
+    use crate::client::{ClientOptions, TaskHubGrpcClient, TlsConfig};
+
     const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
     async fn prune_until_empty(tasks: &mut JoinSet<()>) {
@@ -1282,6 +1312,283 @@ mod tests {
 
         prune_until_empty(&mut tasks).await;
         assert!(tasks.is_empty());
+    }
+
+    // The first byte on the wire is b'P', the plaintext HTTP/2 preface.
+    #[tokio::test]
+    async fn worker_and_client_dial_plaintext_for_http() {
+        use tokio::io::AsyncReadExt;
+
+        for via_client in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = format!("http://{}", listener.local_addr().unwrap());
+            let dial = tokio::spawn(async move {
+                if via_client {
+                    let _ = TaskHubGrpcClient::new(&address).await;
+                } else {
+                    let _ = TaskHubGrpcWorker::new(&address).connect().await;
+                }
+            });
+            let (mut stream, _) = timeout(WAIT_TIMEOUT, listener.accept())
+                .await
+                .expect("no connection")
+                .unwrap();
+            let mut buf = [0u8; 1];
+            stream.read_exact(&mut buf).await.unwrap();
+            dial.abort();
+            assert_eq!(buf[0], b'P', "via_client={via_client}");
+        }
+    }
+
+    // A self-signed certificate, generated for this test run. `subject` keeps
+    // two certificates for the same host apart as issuers.
+    struct TestCert {
+        pem: String,
+        der: tokio_rustls::rustls::pki_types::CertificateDer<'static>,
+        key: Vec<u8>,
+    }
+
+    impl TestCert {
+        fn new(subject: &str, host: &str) -> Self {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new([host.to_string()]).unwrap();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, subject);
+            let cert = params.self_signed(&key).unwrap();
+            Self {
+                pem: cert.pem(),
+                der: cert.der().clone(),
+                key: key.serialize_der(),
+            }
+        }
+    }
+
+    // A TLS server on 127.0.0.1 that completes the TLS and HTTP/2 handshakes.
+    // Returns its https address.
+    async fn tls_server(cert: &TestCert) -> String {
+        use tokio_rustls::rustls;
+
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key.clone());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der.clone()], key.into())
+            .unwrap();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("https://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    if let Ok(mut connection) = h2::server::handshake(stream).await {
+                        while connection.accept().await.is_some() {}
+                    }
+                });
+            }
+        });
+        address
+    }
+
+    // `expect` is empty when the connect must succeed, else a part of the error.
+    fn check_connect(dialer: &str, result: crate::api::Result<()>, expect: &str) {
+        match result {
+            Ok(()) => assert!(expect.is_empty(), "{dialer}: connected, want {expect}"),
+            Err(err) => assert!(
+                !expect.is_empty() && err.to_string().contains(expect),
+                "{dialer}: {err}, want {expect:?}"
+            ),
+        }
+    }
+
+    const CHILD_ADDRESS: &str = "DT_TLS_TEST_ADDRESS";
+    const CHILD_EXPECT: &str = "DT_TLS_TEST_EXPECT";
+
+    // The system root store can only be chosen through SSL_CERT_FILE, which
+    // must not be changed in a process that runs other tests. This test does
+    // nothing in a normal run; `native_roots_child` runs it alone in a child
+    // process that has the variable set.
+    #[tokio::test]
+    async fn native_roots_child() {
+        let Ok(address) = std::env::var(CHILD_ADDRESS) else {
+            return;
+        };
+        let expect = std::env::var(CHILD_EXPECT).unwrap();
+        let fallback = ClientOptions::new().with_tls(TlsConfig::new());
+
+        let worker = TaskHubGrpcWorker::new(&address).connect().await;
+        check_connect("worker", worker.map(|_| ()), &expect);
+        let client = TaskHubGrpcClient::new(&address).await;
+        check_connect("client", client.map(|_| ()), &expect);
+        let client = TaskHubGrpcClient::with_options(&address, fallback).await;
+        check_connect("client with TlsConfig::new()", client.map(|_| ()), &expect);
+    }
+
+    async fn native_roots_child_process(address: &str, roots: &std::path::Path, expect: &str) {
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "worker::grpc_worker::tests::native_roots_child"])
+            .arg("--nocapture")
+            .env("SSL_CERT_FILE", roots)
+            .env_remove("SSL_CERT_DIR")
+            .env(CHILD_ADDRESS, address)
+            .env(CHILD_EXPECT, expect)
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "want {expect:?}\n{stdout}\n{stderr}"
+        );
+    }
+
+    // Full handshakes against a local TLS server: a trusted certificate
+    // connects, an untrusted one and one for another host are rejected. Each
+    // case runs with the CA given through `TlsConfig` and with the CA as the
+    // system root store (worker, client, and client with `TlsConfig::new()`).
+    #[tokio::test]
+    async fn tls_verifies_the_server_certificate() {
+        let trusted = TestCert::new("trusted", "127.0.0.1");
+        let untrusted = TestCert::new("untrusted", "127.0.0.1");
+        let other_host = TestCert::new("other host", "other.test");
+        let server = tls_server(&trusted).await;
+        let other_host_server = tls_server(&other_host).await;
+        let roots = std::env::temp_dir().join(format!("dt-roots-{}.pem", std::process::id()));
+
+        for (address, ca, expect) in [
+            (&server, &trusted, ""),
+            (&server, &untrusted, "UnknownIssuer"),
+            (&other_host_server, &other_host, "not valid for name"),
+        ] {
+            let tls = TlsConfig::new().with_ca_cert_pem(ca.pem.clone().into_bytes());
+            let options = ClientOptions::new().with_tls(tls);
+            let client = TaskHubGrpcClient::with_options(address, options).await;
+            check_connect("client with a CA", client.map(|_| ()), expect);
+
+            std::fs::write(&roots, &ca.pem).unwrap();
+            native_roots_child_process(address, &roots, expect).await;
+        }
+
+        // A host with no root certificates gets an error that says so.
+        std::fs::write(&roots, "").unwrap();
+        native_roots_child_process(&server, &roots, "no native certs found").await;
+        std::fs::remove_file(&roots).unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_and_client_send_api_token() {
+        for via_client in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut connection = h2::server::handshake(stream).await.unwrap();
+                let (request, _respond) = connection.accept().await.unwrap().unwrap();
+                request.headers().get("dapr-api-token").cloned()
+            });
+            let token: tonic::metadata::AsciiMetadataValue = "secret".parse().unwrap();
+            let shutdown = CancellationToken::new();
+            let stop = shutdown.clone();
+            let dial = tokio::spawn(async move {
+                if via_client {
+                    let options = ClientOptions::new().with_api_token(token);
+                    let mut client = TaskHubGrpcClient::with_options(&address, options)
+                        .await
+                        .unwrap();
+                    let _ = client.get_orchestration_state("id", false).await;
+                } else {
+                    let options = WorkerOptions::new().with_api_token(token);
+                    let _ = TaskHubGrpcWorker::with_options(&address, options)
+                        .start(stop)
+                        .await;
+                }
+            });
+            let sent = timeout(WAIT_TIMEOUT, server)
+                .await
+                .expect("no request")
+                .unwrap();
+            shutdown.cancel();
+            dial.abort();
+            assert_eq!(sent.unwrap(), "secret", "via_client={via_client}");
+        }
+    }
+
+    // An https address whose server accepts connections and never answers
+    // the TLS handshake.
+    async fn stalled_tls_server() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("https://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                held.push(listener.accept().await.unwrap().0);
+            }
+        });
+        (address, server)
+    }
+
+    fn tls_endpoint(address: &str) -> Endpoint {
+        Endpoint::from_shared(address.to_string())
+            .unwrap()
+            .tls_config(tonic::transport::ClientTlsConfig::new())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn connect_timeout_covers_tls_handshake() {
+        let (address, _server) = stalled_tls_server().await;
+        let short = Duration::from_millis(200);
+        let ca = TestCert::new("stalled", "127.0.0.1");
+
+        let worker = TaskHubGrpcWorker::from_endpoint_with_options(
+            tls_endpoint(&address),
+            WorkerOptions::new().with_connect_timeout(short),
+        );
+        let options = ClientOptions::new()
+            .with_tls(TlsConfig::new().with_ca_cert_pem(ca.pem.into_bytes()))
+            .with_connect_timeout(short);
+        let worker = timeout(WAIT_TIMEOUT, worker.connect())
+            .await
+            .expect("worker connect did not time out")
+            .map(|_| ());
+        let client = timeout(
+            WAIT_TIMEOUT,
+            TaskHubGrpcClient::with_options(&address, options),
+        )
+        .await
+        .expect("client connect did not time out")
+        .map(|_| ());
+        for err in [worker.unwrap_err(), client.unwrap_err()] {
+            assert!(err.to_string().contains("timed out"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_a_stalled_connect() {
+        let (address, _server) = stalled_tls_server().await;
+        let mut options = WorkerOptions::new();
+        options.connect_timeout = None;
+        let worker = TaskHubGrpcWorker::from_endpoint_with_options(tls_endpoint(&address), options);
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            stop.cancel();
+        });
+        timeout(WAIT_TIMEOUT, worker.start(shutdown))
+            .await
+            .expect("shutdown did not interrupt the connect")
+            .unwrap();
     }
 
     /// Simulates repeated waves of short-lived work items arriving while a few
