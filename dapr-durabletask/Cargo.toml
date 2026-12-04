@@ -18,7 +18,7 @@ proto = []
 dapr-durabletask-proto = { path = "../dapr-durabletask-proto", version = "0.0.4" }
 
 # gRPC
-tonic = { version = "0.14.5", features = ["tls-ring"] }
+tonic = { version = "0.14.5", features = ["tls-aws-lc", "tls-native-roots"] }
 
 # Async runtime
 tokio = { version = "1.52.3", features = ["full"] }
@@ -43,6 +43,9 @@ futures = "0.3.32"
 rand = "0.10.1"
 
 [dev-dependencies]
+h2 = "0.4.21"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 tracing-subscriber = "0.3.23"
 libc = "0.2.186"
 opentelemetry = "0.33.0"

@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use tonic::metadata::AsciiMetadataValue;
+
 use super::reconnect_policy::ReconnectPolicy;
 use crate::internal::DEFAULT_MAX_IDENTIFIER_LENGTH;
 
@@ -66,7 +68,7 @@ impl HistoryCacheOptions {
 }
 
 /// Configuration options for [`TaskHubGrpcWorker`](super::TaskHubGrpcWorker).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WorkerOptions {
     /// Maximum number of concurrent work items (orchestrations + activities)
     /// processed simultaneously. The worker stops accepting new work items
@@ -115,6 +117,50 @@ pub struct WorkerOptions {
 
     /// Bounds and TTL of the stateful-history cache.
     pub history_cache: HistoryCacheOptions,
+
+    /// Timeout for each connect attempt, including the TLS handshake
+    /// (default 20 seconds). A timeout set on an [`Endpoint`] passed to
+    /// [`TaskHubGrpcWorker::from_endpoint`] takes precedence.
+    ///
+    /// [`Endpoint`]: tonic::transport::Endpoint
+    /// [`TaskHubGrpcWorker::from_endpoint`]: super::TaskHubGrpcWorker::from_endpoint
+    pub connect_timeout: Option<Duration>,
+
+    /// Dapr API token, sent as the `dapr-api-token` metadata of every request.
+    pub api_token: Option<AsciiMetadataValue>,
+}
+
+// Not derived: the API token must never be printed, whether or not it was
+// marked sensitive.
+impl std::fmt::Debug for WorkerOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            max_concurrent_work_items,
+            max_event_names,
+            max_events_per_name,
+            max_pending_tasks_per_name,
+            max_json_payload_size,
+            max_identifier_length,
+            reconnect_policy,
+            stateful_history,
+            history_cache,
+            connect_timeout,
+            api_token,
+        } = self;
+        f.debug_struct("WorkerOptions")
+            .field("max_concurrent_work_items", max_concurrent_work_items)
+            .field("max_event_names", max_event_names)
+            .field("max_events_per_name", max_events_per_name)
+            .field("max_pending_tasks_per_name", max_pending_tasks_per_name)
+            .field("max_json_payload_size", max_json_payload_size)
+            .field("max_identifier_length", max_identifier_length)
+            .field("reconnect_policy", reconnect_policy)
+            .field("stateful_history", stateful_history)
+            .field("history_cache", history_cache)
+            .field("connect_timeout", connect_timeout)
+            .field("api_token", &api_token.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl Default for WorkerOptions {
@@ -129,6 +175,8 @@ impl Default for WorkerOptions {
             reconnect_policy: ReconnectPolicy::default(),
             stateful_history: true,
             history_cache: HistoryCacheOptions::default(),
+            connect_timeout: Some(Duration::from_secs(20)),
+            api_token: None,
         }
     }
 }
@@ -195,6 +243,20 @@ impl WorkerOptions {
         self.with_stateful_history(false)
     }
 
+    /// Set the timeout for each connect attempt, including the TLS handshake.
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
+        self
+    }
+
+    /// Send `token` as the `dapr-api-token` metadata of every request.
+    /// `Debug` output of the options never shows it.
+    pub fn with_api_token(mut self, mut token: AsciiMetadataValue) -> Self {
+        token.set_sensitive(true);
+        self.api_token = Some(token);
+        self
+    }
+
     /// Replace the whole history cache configuration.
     pub fn with_history_cache(mut self, cache: HistoryCacheOptions) -> Self {
         self.history_cache = cache;
@@ -246,6 +308,17 @@ impl WorkerOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_never_shows_the_api_token() {
+        let mut options = WorkerOptions::new().with_api_token("secret-a".parse().unwrap());
+        assert!(!format!("{options:?}").contains("secret-a"));
+        // Set on the field, so the builder did not mark it sensitive.
+        options.api_token = Some("secret-b".parse().unwrap());
+        let debug = format!("{options:?}");
+        assert!(!debug.contains("secret-b"), "{debug}");
+        assert!(debug.contains("api_token: Some(\"[REDACTED]\")"), "{debug}");
+    }
 
     #[test]
     fn stateful_history_and_cache_builders() {
