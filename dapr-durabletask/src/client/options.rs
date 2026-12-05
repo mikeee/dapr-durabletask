@@ -316,6 +316,8 @@ impl NewOrchestrationOptions {
             parent_trace_context,
             enforce_unique_instance_id: self.enforce_unique_instance_id,
             router: router_for(self.app_id.as_deref()),
+            ordering: None,
+            priority: None,
         }
     }
 }

@@ -212,6 +212,33 @@ impl ActivityTerminalStatus {
         }
     }
 }
+/// WorkflowOrdering queues a workflow instance behind every other instance of
+/// the same app started with the same key: it stays PENDING and runs no
+/// workflow code until each instance accepted before it under the key has
+/// completed, failed or been terminated. ContinueAsNew does not release the
+/// key.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct WorkflowOrdering {
+    /// key names the queue. Letters, digits, '-' and '\_' only, at most 64
+    /// characters.
+    #[prost(string, tag = "1")]
+    pub key: ::prost::alloc::string::String,
+    /// onPredecessorFailure is what the instance does when the instance before
+    /// it under the key did not complete successfully. Unset means CONTINUE.
+    #[prost(enumeration = "OrderingFailurePolicy", optional, tag = "2")]
+    pub on_predecessor_failure: ::core::option::Option<i32>,
+}
+/// Priority orders a workflow's work against other waiting work.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Priority {
+    #[prost(enumeration = "PriorityLevel", optional, tag = "1")]
+    pub priority_level: ::core::option::Option<i32>,
+    /// fairnessWeight is 1 to 1000.
+    #[prost(uint32, optional, tag = "2")]
+    pub fairness_weight: ::core::option::Option<u32>,
+}
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TaskRouter {
@@ -432,6 +459,86 @@ impl OrchestrationStatus {
         }
     }
 }
+/// OrderingFailurePolicy is what a workflow instance does when the instance
+/// before it under its ordering key ran and did not complete successfully: it
+/// failed or was terminated. An instance that never ran, such as one
+/// cancelled by this policy, is skipped: the instance after it applies its own
+/// policy to the same failure.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum OrderingFailurePolicy {
+    /// Run anyway.
+    Continue = 0,
+    /// Stay pending, holding up the key, until the failed instance is started
+    /// again under its instance ID and completes, or is purged.
+    Block = 1,
+    /// Complete as terminated without running.
+    Cancel = 2,
+}
+impl OrderingFailurePolicy {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Continue => "ORDERING_FAILURE_POLICY_CONTINUE",
+            Self::Block => "ORDERING_FAILURE_POLICY_BLOCK",
+            Self::Cancel => "ORDERING_FAILURE_POLICY_CANCEL",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "ORDERING_FAILURE_POLICY_CONTINUE" => Some(Self::Continue),
+            "ORDERING_FAILURE_POLICY_BLOCK" => Some(Self::Block),
+            "ORDERING_FAILURE_POLICY_CANCEL" => Some(Self::Cancel),
+            _ => None,
+        }
+    }
+}
+/// PriorityLevel ranks a workflow's work against other waiting work. A higher
+/// value is served first. Unspecified is the same as unset: the host picks.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum PriorityLevel {
+    Unspecified = 0,
+    Background = 1,
+    Low = 2,
+    Normal = 3,
+    High = 4,
+    Critical = 5,
+}
+impl PriorityLevel {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "PRIORITY_LEVEL_UNSPECIFIED",
+            Self::Background => "PRIORITY_LEVEL_BACKGROUND",
+            Self::Low => "PRIORITY_LEVEL_LOW",
+            Self::Normal => "PRIORITY_LEVEL_NORMAL",
+            Self::High => "PRIORITY_LEVEL_HIGH",
+            Self::Critical => "PRIORITY_LEVEL_CRITICAL",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "PRIORITY_LEVEL_UNSPECIFIED" => Some(Self::Unspecified),
+            "PRIORITY_LEVEL_BACKGROUND" => Some(Self::Background),
+            "PRIORITY_LEVEL_LOW" => Some(Self::Low),
+            "PRIORITY_LEVEL_NORMAL" => Some(Self::Normal),
+            "PRIORITY_LEVEL_HIGH" => Some(Self::High),
+            "PRIORITY_LEVEL_CRITICAL" => Some(Self::Critical),
+            _ => None,
+        }
+    }
+}
 /// HistoryPropagationScope controls how history is propagated to a child
 /// workflow or activity
 #[allow(clippy::all)]
@@ -448,6 +555,12 @@ pub enum HistoryPropagationScope {
     /// chain. Any propagated history this workflow received from its
     /// parent is forwarded to the child.
     Lineage = 2,
+    /// Propagate only the caller's ExecutionStarted event: its name, input,
+    /// instance and tags, without the events that followed it or any
+    /// ancestral history. Use it when the child needs to know which run
+    /// called it but not what that run has done. An engine that predates
+    /// this value sends OWN_HISTORY instead.
+    StartEventOnly = 3,
 }
 impl HistoryPropagationScope {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -459,6 +572,7 @@ impl HistoryPropagationScope {
             Self::None => "HISTORY_PROPAGATION_SCOPE_NONE",
             Self::OwnHistory => "HISTORY_PROPAGATION_SCOPE_OWN_HISTORY",
             Self::Lineage => "HISTORY_PROPAGATION_SCOPE_LINEAGE",
+            Self::StartEventOnly => "HISTORY_PROPAGATION_SCOPE_START_EVENT_ONLY",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -467,6 +581,7 @@ impl HistoryPropagationScope {
             "HISTORY_PROPAGATION_SCOPE_NONE" => Some(Self::None),
             "HISTORY_PROPAGATION_SCOPE_OWN_HISTORY" => Some(Self::OwnHistory),
             "HISTORY_PROPAGATION_SCOPE_LINEAGE" => Some(Self::Lineage),
+            "HISTORY_PROPAGATION_SCOPE_START_EVENT_ONLY" => Some(Self::StartEventOnly),
             _ => None,
         }
     }
@@ -495,6 +610,13 @@ pub struct ExecutionStartedEvent {
         ::prost::alloc::string::String,
         ::prost::alloc::string::String,
     >,
+    /// ordering is the CreateInstanceRequest.ordering the instance was created
+    /// with, carried to every ContinueAsNew generation.
+    #[prost(message, optional, tag = "10")]
+    pub ordering: ::core::option::Option<WorkflowOrdering>,
+    /// priority is what the instance was started with, kept across ContinueAsNew.
+    #[prost(message, optional, tag = "11")]
+    pub priority: ::core::option::Option<Priority>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -649,14 +771,25 @@ pub struct ChildWorkflowInstanceFailedEvent {
 /// DetachedWorkflowInstanceCreatedEvent records that a running workflow
 /// created a new, detached workflow instance via CreateDetachedWorkflowAction.
 /// The new workflow has no parent linkage (no completion or failure flows
-/// back), so this event only stores a pointer to the spawned instance — the
-/// inputs themselves are consumed directly from the action when scheduling.
+/// back), so this event stores the spawned instance's ID, workflow name and
+/// version, so the caller's history identifies which workflow it started. The
+/// app that runs it is in the history event's router. The input is not
+/// stored: it is consumed directly from the action when scheduling.
 /// Replay matches on instanceId, so it is the same value the action carried.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct DetachedWorkflowInstanceCreatedEvent {
     #[prost(string, tag = "1")]
     pub instance_id: ::prost::alloc::string::String,
+    /// name of the spawned workflow, copied from
+    /// CreateDetachedWorkflowAction.name. Empty in events written before this
+    /// field was added.
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    /// version of the spawned workflow, copied from
+    /// CreateDetachedWorkflowAction.version. Absent when the action set none.
+    #[prost(message, optional, tag = "3")]
+    pub version: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// Indicates the timer was created by a createTimer call with no special origin.
 #[allow(clippy::all)]
@@ -1427,6 +1560,13 @@ pub struct CreateInstanceRequest {
     /// the client.
     #[prost(message, optional, tag = "11")]
     pub router: ::core::option::Option<TaskRouter>,
+    /// ordering, when set, runs the instance in FIFO order with the other
+    /// instances of its key. Unset means unordered.
+    #[prost(message, optional, tag = "12")]
+    pub ordering: ::core::option::Option<WorkflowOrdering>,
+    /// priority is the caller's priority. Host configuration may override it.
+    #[prost(message, optional, tag = "13")]
+    pub priority: ::core::option::Option<Priority>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -1761,6 +1901,16 @@ pub enum WorkerCapability {
     /// proxies with a stream idle timeout do not close the stream while no work
     /// is due. Workers that do not advertise this never receive a health ping.
     HealthPing = 3,
+    /// Indicates that the worker keeps receiving and running workflow work
+    /// items while its CompleteActivityTask calls are outstanding. The service
+    /// may then answer CompleteActivityTask for an activity dispatched on this
+    /// stream only once the result is recorded in the workflow that scheduled
+    /// it. Recording the result can wait for that workflow's current turn, so
+    /// a worker that runs activities and workflows on one bounded pool must
+    /// not advertise this: every thread could wait on a turn that has no
+    /// thread left to run on. Workers that do not advertise this are answered
+    /// as soon as the result is accepted.
+    ActivityCompletionWaitsForSave = 4,
 }
 impl WorkerCapability {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -1772,6 +1922,9 @@ impl WorkerCapability {
             Self::Unspecified => "WORKER_CAPABILITY_UNSPECIFIED",
             Self::StatefulHistory => "WORKER_CAPABILITY_STATEFUL_HISTORY",
             Self::HealthPing => "WORKER_CAPABILITY_HEALTH_PING",
+            Self::ActivityCompletionWaitsForSave => {
+                "WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE"
+            }
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -1780,6 +1933,9 @@ impl WorkerCapability {
             "WORKER_CAPABILITY_UNSPECIFIED" => Some(Self::Unspecified),
             "WORKER_CAPABILITY_STATEFUL_HISTORY" => Some(Self::StatefulHistory),
             "WORKER_CAPABILITY_HEALTH_PING" => Some(Self::HealthPing),
+            "WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE" => {
+                Some(Self::ActivityCompletionWaitsForSave)
+            }
             _ => None,
         }
     }

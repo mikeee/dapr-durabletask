@@ -158,7 +158,7 @@ pub struct WorkflowMetadata {
     pub started_at: ::core::option::Option<::prost_types::Timestamp>,
 }
 #[allow(clippy::all)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct BackendWorkflowStateMetadata {
     #[prost(uint64, tag = "1")]
     pub inbox_length: u64,
@@ -180,6 +180,29 @@ pub struct BackendWorkflowStateMetadata {
     /// tampering bound.
     #[prost(uint64, tag = "6")]
     pub external_signing_certificate_length: u64,
+    /// ordering is the instance's place in its ordering key's queue. Unset for
+    /// an instance created without an ordering key.
+    #[prost(message, optional, tag = "7")]
+    pub ordering: ::core::option::Option<BackendWorkflowOrderingMetadata>,
+}
+/// BackendWorkflowOrderingMetadata tracks a keyed instance in its ordering
+/// key's queue.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct BackendWorkflowOrderingMetadata {
+    /// createExecutionId is the executionId of the ExecutionStartedEvent the
+    /// instance was created with. It identifies the instance in the queue, and
+    /// is kept across ContinueAsNew, which gives each generation a new
+    /// executionId.
+    #[prost(string, tag = "1")]
+    pub create_execution_id: ::prost::alloc::string::String,
+    /// released is set once the ordering key let the instance run.
+    #[prost(bool, optional, tag = "2")]
+    pub released: ::core::option::Option<bool>,
+    /// done is set once the ordering key acknowledged that the completed
+    /// instance no longer holds it.
+    #[prost(bool, optional, tag = "3")]
+    pub done: ::core::option::Option<bool>,
 }
 /// A signing identity's X.509 certificate, stored once and referenced by index
 /// from HistorySignature entries. This avoids duplicating the certificate
