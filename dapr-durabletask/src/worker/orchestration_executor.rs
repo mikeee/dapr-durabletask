@@ -165,13 +165,15 @@ impl OrchestrationExecutor {
             let mut recorded_detached: Vec<(i32, String)> = Vec::new();
             for event in old_events {
                 if let Some(EventType::DetachedWorkflowInstanceCreated(e)) = &event.event_type
-                    && recorded_detached
-                        .last()
-                        .is_none_or(|(id, _)| *id < event.event_id)
+                    && !recorded_detached
+                        .iter()
+                        .any(|(id, _)| *id == event.event_id)
                 {
                     recorded_detached.push((event.event_id, e.instance_id.clone()));
                 }
             }
+            // A retried partial dispatch records an earlier spawn after a later one.
+            recorded_detached.sort_by_key(|(id, _)| *id);
             inner.recorded_detached = recorded_detached;
             // Stash the propagated history (if any) before running the function so
             // that ctx.propagated_history() is available during user code.
