@@ -48,8 +48,10 @@ first under **⚠️ Breaking changes** in each release.
 
 - tonic's TLS uses the rustls aws-lc-rs provider (`tls-aws-lc`) instead of
   ring (`tls-ring`), and enables `tls-native-roots`. aws-lc-rs offers the
-  hybrid post-quantum key exchange X25519MLKEM768. Building aws-lc-sys needs
-  a C compiler, and cmake on some targets.
+  hybrid post-quantum key exchange X25519MLKEM768. The public API does not
+  change, but the build does: aws-lc-sys is a heavier build than ring. Like
+  ring it needs a C compiler. It may also need CMake on some targets, and
+  NASM on Windows, which matters most when cross-compiling.
 
 ## [0.0.5]
 
