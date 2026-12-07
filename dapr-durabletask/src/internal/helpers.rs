@@ -1,5 +1,12 @@
+use std::time::Duration;
+
+use tonic::metadata::AsciiMetadataValue;
+use tonic::service::interceptor::InterceptedService;
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
+
 use crate::api::DurableTaskError;
 use crate::proto::prost_types::Timestamp;
+use crate::proto::task_hub_sidecar_service_client::TaskHubSidecarServiceClient;
 
 #[cfg(test)]
 use crate::proto::{
@@ -10,6 +17,105 @@ use crate::proto::{
 
 /// Maximum default allowed length for names and instance IDs.
 pub(crate) const DEFAULT_MAX_IDENTIFIER_LENGTH: usize = 1_024;
+
+/// The sidecar gRPC stub. It adds the Dapr API token, if set, to every request.
+pub(crate) type SidecarClient = TaskHubSidecarServiceClient<InterceptedService<Channel, ApiToken>>;
+
+#[derive(Clone)]
+pub(crate) struct ApiToken(Option<AsciiMetadataValue>);
+
+impl ApiToken {
+    // A sensitive header value is not printed by `Debug` on the request or
+    // its headers (h2 logs them at trace level) and is not HPACK-indexed.
+    fn new(mut token: Option<AsciiMetadataValue>) -> Self {
+        if let Some(token) = &mut token {
+            token.set_sensitive(true);
+        }
+        Self(token)
+    }
+}
+
+impl tonic::service::Interceptor for ApiToken {
+    fn call(
+        &mut self,
+        mut request: tonic::Request<()>,
+    ) -> Result<tonic::Request<()>, tonic::Status> {
+        if let Some(token) = &self.0 {
+            request
+                .metadata_mut()
+                .insert("dapr-api-token", token.clone());
+        }
+        Ok(request)
+    }
+}
+
+pub(crate) fn sidecar_client(
+    channel: Channel,
+    api_token: Option<AsciiMetadataValue>,
+) -> SidecarClient {
+    TaskHubSidecarServiceClient::with_interceptor(channel, ApiToken::new(api_token))
+}
+
+/// An error with its sources. tonic's transport error prints only
+/// "transport error" and keeps the cause in `source()`.
+fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut text = err.to_string();
+    let mut source = err.source();
+    while let Some(err) = source {
+        // Wrappers such as io::Error often print the same text as their source.
+        let cause = err.to_string();
+        if !text.ends_with(&cause) {
+            text = format!("{text}: {cause}");
+        }
+        source = err.source();
+    }
+    text
+}
+
+/// Build the tonic [`Endpoint`] for a sidecar address.
+///
+/// `tls` is applied when given. Otherwise an `https` address uses TLS that
+/// verifies the server against the platform's trusted roots and the host name.
+pub(crate) fn endpoint(
+    address: &str,
+    tls: Option<ClientTlsConfig>,
+) -> Result<Endpoint, DurableTaskError> {
+    const USER_AGENT: &str = concat!("dapr-durabletask/rust/", env!("CARGO_PKG_VERSION"));
+
+    let endpoint = Endpoint::from_shared(address.to_string())
+        .map_err(|e| DurableTaskError::InvalidAddress(error_chain(&e)))?
+        .user_agent(USER_AGENT)
+        .map_err(|e| DurableTaskError::InvalidAddress(error_chain(&e)))?;
+    let tls = tls.or_else(|| {
+        (endpoint.uri().scheme_str() == Some("https"))
+            .then(|| ClientTlsConfig::new().with_native_roots())
+    });
+    match tls {
+        Some(tls) => endpoint.tls_config(tls).map_err(|e| {
+            DurableTaskError::ConnectionFailed(format!(
+                "TLS configuration failed: {}",
+                error_chain(&e)
+            ))
+        }),
+        None => Ok(endpoint),
+    }
+}
+
+/// Connect `endpoint`. `timeout` bounds the whole connect, including the TLS
+/// handshake, which tonic's `Endpoint::connect_timeout` does not cover.
+pub(crate) async fn connect(
+    endpoint: Endpoint,
+    timeout: Option<Duration>,
+) -> Result<Channel, DurableTaskError> {
+    let connect = endpoint.connect();
+    let connected = match timeout {
+        Some(timeout) => tokio::time::timeout(timeout, connect).await.map_err(|_| {
+            DurableTaskError::ConnectionFailed(format!("connect timed out after {timeout:?}"))
+        })?,
+        None => connect.await,
+    };
+    connected.map_err(|e| DurableTaskError::ConnectionFailed(error_chain(&e)))
+}
 
 /// Validate that a string identifier is within bounds and contains no control characters.
 pub fn validate_identifier(
@@ -150,6 +256,21 @@ pub fn to_string_value(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_token_header_is_always_sensitive() {
+        use tonic::service::Interceptor;
+
+        // Not marked sensitive by the caller.
+        let token: AsciiMetadataValue = "secret-token".parse().unwrap();
+        let request = ApiToken::new(Some(token))
+            .call(tonic::Request::new(()))
+            .unwrap();
+        let header = request.metadata().get("dapr-api-token").unwrap();
+        assert_eq!(header, "secret-token");
+        assert!(header.is_sensitive());
+        assert!(!format!("{request:?}").contains("secret-token"));
+    }
 
     #[test]
     fn test_timestamp_roundtrip() {

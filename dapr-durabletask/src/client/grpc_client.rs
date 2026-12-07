@@ -5,7 +5,6 @@ use crate::api::{
 };
 use crate::internal;
 use crate::proto;
-use crate::proto::task_hub_sidecar_service_client::TaskHubSidecarServiceClient;
 
 use super::options::{
     ClientOptions, FetchOptions, ListInstanceIdsOptions, NewOrchestrationOptions, PurgeOptions,
@@ -29,7 +28,7 @@ pub struct InstanceIdPage {
 
 /// Client for managing orchestrations via a gRPC connection to a sidecar.
 pub struct TaskHubGrpcClient {
-    inner: TaskHubSidecarServiceClient<Channel>,
+    inner: internal::SidecarClient,
     options: ClientOptions,
 }
 
@@ -38,13 +37,7 @@ pub struct TaskHubGrpcClient {
 /// Build a tonic [`Channel`] from the host address and client options,
 /// applying TLS, keepalive, connect timeout, and message-size limits.
 async fn build_channel(host_address: &str, options: &ClientOptions) -> Result<Channel> {
-    const USER_AGENT: &str = concat!("dapr-durabletask/rust/", env!("CARGO_PKG_VERSION"));
-
-    let mut builder = Channel::from_shared(host_address.to_string())
-        .map_err(|e| DurableTaskError::InvalidAddress(e.to_string()))?
-        .user_agent(USER_AGENT)
-        .map_err(|e| DurableTaskError::InvalidAddress(e.to_string()))?;
-
+    let mut custom_tls = None;
     if let Some(tls) = &options.tls {
         if tls.skip_verify {
             return Err(DurableTaskError::Other(
@@ -56,6 +49,8 @@ async fn build_channel(host_address: &str, options: &ClientOptions) -> Result<Ch
 
         if let Some(ca_pem) = &tls.ca_cert_pem {
             tls_config = tls_config.ca_certificate(Certificate::from_pem(ca_pem));
+        } else {
+            tls_config = tls_config.with_native_roots();
         }
 
         match (&tls.client_cert_pem, &tls.client_key_pem) {
@@ -74,10 +69,10 @@ async fn build_channel(host_address: &str, options: &ClientOptions) -> Result<Ch
             tls_config = tls_config.domain_name(domain.clone());
         }
 
-        builder = builder
-            .tls_config(tls_config)
-            .map_err(|e| DurableTaskError::ConnectionFailed(e.to_string()))?;
+        custom_tls = Some(tls_config);
     }
+
+    let mut builder = internal::endpoint(host_address, custom_tls)?;
 
     if let Some(timeout) = options.connect_timeout {
         builder = builder.connect_timeout(timeout);
@@ -87,15 +82,12 @@ async fn build_channel(host_address: &str, options: &ClientOptions) -> Result<Ch
         builder = builder.tcp_keepalive(Some(interval));
     }
 
-    builder
-        .connect()
-        .await
-        .map_err(|e| DurableTaskError::ConnectionFailed(e.to_string()))
+    internal::connect(builder, options.connect_timeout).await
 }
 
 /// Wrap a channel in the gRPC client stub, applying the max-message-size limit.
-fn make_stub(channel: Channel, options: &ClientOptions) -> TaskHubSidecarServiceClient<Channel> {
-    let mut stub = TaskHubSidecarServiceClient::new(channel);
+fn make_stub(channel: Channel, options: &ClientOptions) -> internal::SidecarClient {
+    let mut stub = internal::sidecar_client(channel, options.api_token.clone());
     if let Some(size) = options.max_grpc_message_size {
         stub = stub.max_decoding_message_size(size);
     }
