@@ -69,7 +69,9 @@ impl TryFrom<proto::HistoryPropagationScope> for HistoryPropagationScope {
         match scope {
             proto::HistoryPropagationScope::OwnHistory => Ok(Self::OwnHistory),
             proto::HistoryPropagationScope::Lineage => Ok(Self::Lineage),
-            proto::HistoryPropagationScope::None => Err(()),
+            // StartEventOnly arrived with the v0.8.0 protos and is not exposed by this crate yet.
+            proto::HistoryPropagationScope::None
+            | proto::HistoryPropagationScope::StartEventOnly => Err(()),
         }
     }
 }
