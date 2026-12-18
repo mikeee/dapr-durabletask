@@ -72,11 +72,7 @@ async fn build_channel(host_address: &str, options: &ClientOptions) -> Result<Ch
         custom_tls = Some(tls_config);
     }
 
-    let mut builder = internal::endpoint(host_address, custom_tls)?;
-
-    if let Some(timeout) = options.connect_timeout {
-        builder = builder.connect_timeout(timeout);
-    }
+    let mut builder = internal::endpoint(host_address, custom_tls, options.connect_timeout)?;
 
     if let Some(interval) = options.keepalive_interval {
         builder = builder.tcp_keepalive(Some(interval));
@@ -113,7 +109,8 @@ impl TaskHubGrpcClient {
     ///
     /// # Errors
     /// Returns [`DurableTaskError::InvalidAddress`] if `host_address` is not a
-    /// valid URI, [`DurableTaskError::Other`] if TLS options are inconsistent
+    /// valid URI, or `options.tls` is set and `host_address` is not
+    /// `https://`, [`DurableTaskError::Other`] if TLS options are inconsistent
     /// (e.g. only one of `client_cert_pem` / `client_key_pem` is set, or
     /// `skip_verify` is requested), or [`DurableTaskError::ConnectionFailed`] /
     /// [`DurableTaskError::GrpcError`] if the underlying transport cannot be

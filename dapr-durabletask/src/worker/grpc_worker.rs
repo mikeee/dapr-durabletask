@@ -239,7 +239,9 @@ impl TaskHubGrpcWorker {
     async fn connect(&self) -> crate::api::Result<Channel> {
         let endpoint = match &self.endpoint {
             Some(endpoint) => endpoint.clone(),
-            None => crate::internal::endpoint(&self.host_address, None)?,
+            None => {
+                crate::internal::endpoint(&self.host_address, None, self.options.connect_timeout)?
+            }
         };
         let timeout = endpoint
             .get_connect_timeout()
@@ -1364,9 +1366,7 @@ mod tests {
         }
     }
 
-    // A TLS server on 127.0.0.1 that completes the TLS and HTTP/2 handshakes.
-    // Returns its https address.
-    async fn tls_server(cert: &TestCert) -> String {
+    fn tls_acceptor(cert: &TestCert) -> tokio_rustls::TlsAcceptor {
         use tokio_rustls::rustls;
 
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key.clone());
@@ -1378,8 +1378,13 @@ mod tests {
             .with_single_cert(vec![cert.der.clone()], key.into())
             .unwrap();
         config.alpn_protocols = vec![b"h2".to_vec()];
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        tokio_rustls::TlsAcceptor::from(Arc::new(config))
+    }
 
+    // A TLS server on 127.0.0.1 that completes the TLS and HTTP/2 handshakes.
+    // Returns its https address.
+    async fn tls_server(cert: &TestCert) -> String {
+        let acceptor = tls_acceptor(cert);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("https://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
@@ -1568,8 +1573,57 @@ mod tests {
         .await
         .expect("client connect did not time out")
         .map(|_| ());
+        // The client's TLS handshake timeout has the same length as the
+        // connect timeout around it, so either can fire first.
         for err in [worker.unwrap_err(), client.unwrap_err()] {
-            assert!(err.to_string().contains("timed out"), "{err}");
+            let err = err.to_string();
+            assert!(
+                err.contains("timed out") || err.contains("TLS handshake timeout"),
+                "{err}"
+            );
+        }
+    }
+
+    // The connection the client made drops, and the server then never
+    // answers a TLS handshake. Calls reconnect inside the channel, past the
+    // timeout of the first connect, and must still fail rather than wait.
+    #[tokio::test]
+    async fn connect_timeout_bounds_reconnects() {
+        let cert = TestCert::new("reconnect", "127.0.0.1");
+        let acceptor = tls_acceptor(&cert);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("https://{}", listener.local_addr().unwrap());
+        let (close, close_rx) = oneshot::channel::<()>();
+        let (closed_tx, closed) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let stream = acceptor.accept(stream).await.unwrap();
+            let connection = h2::server::handshake(stream).await.unwrap();
+            let _ = close_rx.await;
+            drop(connection);
+            let _ = closed_tx.send(());
+            let mut held = Vec::new();
+            loop {
+                held.push(listener.accept().await.unwrap().0);
+            }
+        });
+
+        let options = ClientOptions::new()
+            .with_tls(TlsConfig::new().with_ca_cert_pem(cert.pem.into_bytes()))
+            .with_connect_timeout(Duration::from_millis(200));
+        let mut client = TaskHubGrpcClient::with_options(&address, options)
+            .await
+            .unwrap();
+        close.send(()).unwrap();
+        closed.await.unwrap();
+
+        // The first call may still go out on the closed connection and fail
+        // at once; the second has to reconnect.
+        for call in 0..2 {
+            let result = timeout(WAIT_TIMEOUT, client.get_orchestration_state("id", false))
+                .await
+                .unwrap_or_else(|_| panic!("call {call} waited on a stalled reconnect"));
+            assert!(result.is_err(), "call {call} succeeded");
         }
     }
 

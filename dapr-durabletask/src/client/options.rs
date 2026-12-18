@@ -128,11 +128,13 @@ pub struct ClientOptions {
     /// names, instance IDs, and event names.
     pub max_identifier_length: usize,
 
-    /// TLS configuration. When `None`, an `https://` address uses TLS with the
-    /// system root CA store and any other address is plaintext.
+    /// TLS configuration. When set, the address must be `https://`. When
+    /// `None`, an `https://` address uses TLS with the system root CA store
+    /// and any other address is plaintext.
     pub tls: Option<TlsConfig>,
 
     /// Timeout for connecting to the sidecar, including the TLS handshake.
+    /// It also bounds the TCP connect and the TLS handshake of each reconnect.
     pub connect_timeout: Option<Duration>,
 
     /// Dapr API token, sent as the `dapr-api-token` metadata of every request.
@@ -210,7 +212,7 @@ impl ClientOptions {
         self
     }
 
-    /// Enable TLS with the given configuration.
+    /// Enable TLS with the given configuration. The address must be `https://`.
     /// Pass [`TlsConfig::default()`] to use system CA certificates.
     pub fn with_tls(mut self, tls: TlsConfig) -> Self {
         self.tls = Some(tls);

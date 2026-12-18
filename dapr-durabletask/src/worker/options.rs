@@ -119,8 +119,10 @@ pub struct WorkerOptions {
     pub history_cache: HistoryCacheOptions,
 
     /// Timeout for each connect attempt, including the TLS handshake
-    /// (default 20 seconds). A timeout set on an [`Endpoint`] passed to
-    /// [`TaskHubGrpcWorker::from_endpoint`] takes precedence.
+    /// (default 20 seconds). It also bounds the TCP connect and the TLS
+    /// handshake of each reconnect of the connection. A timeout set on an
+    /// [`Endpoint`] passed to [`TaskHubGrpcWorker::from_endpoint`] takes
+    /// precedence, and that endpoint's own settings bound its reconnects.
     ///
     /// [`Endpoint`]: tonic::transport::Endpoint
     /// [`TaskHubGrpcWorker::from_endpoint`]: super::TaskHubGrpcWorker::from_endpoint

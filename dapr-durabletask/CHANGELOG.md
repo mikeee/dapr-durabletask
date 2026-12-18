@@ -7,6 +7,13 @@ first under **⚠️ Breaking changes** in each release.
 
 ## [Unreleased]
 
+### ⚠️ Breaking changes
+
+- `ClientOptions::tls` now requires an `https://` address. With any other
+  address `TaskHubGrpcClient::with_options` returns
+  `DurableTaskError::InvalidAddress`. tonic ignored the TLS settings for such
+  an address and silently connected in plaintext.
+
 ### Added
 
 - **TLS for `https://` addresses:** `TaskHubGrpcWorker` and
@@ -35,9 +42,12 @@ first under **⚠️ Breaking changes** in each release.
 - The connect timeout now covers the TLS handshake, not only the TCP
   connection. `ClientOptions::connect_timeout` applies to the whole connect,
   and the new `WorkerOptions::connect_timeout` (default 20 seconds) bounds
-  each worker connect attempt. A timeout set on an `Endpoint` passed to
-  `from_endpoint` takes precedence. A server that accepted the connection and
-  never answered the handshake used to block the worker for good.
+  each worker connect attempt. Both also bound the TCP connect and the TLS
+  handshake of each later reconnect of the connection, so a stalled handshake
+  on a reconnect no longer blocks every call on it. A timeout set on an
+  `Endpoint` passed to `from_endpoint` takes precedence. A server that
+  accepted the connection and never answered the handshake used to block the
+  worker for good.
 - Cancelling the worker's shutdown token now interrupts a connect attempt.
 - Connection errors include their cause, for example
   `Connection failed: TLS configuration failed: transport error: no native

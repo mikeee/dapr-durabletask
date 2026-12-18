@@ -74,22 +74,35 @@ fn error_chain(err: &dyn std::error::Error) -> String {
 
 /// Build the tonic [`Endpoint`] for a sidecar address.
 ///
-/// `tls` is applied when given. Otherwise an `https` address uses TLS that
-/// verifies the server against the platform's trusted roots and the host name.
+/// `tls` is applied when given, and then the address must be `https`: tonic
+/// would otherwise ignore it and connect in plaintext. Without `tls`, an
+/// `https` address uses TLS that verifies the server against the platform's
+/// trusted roots and the host name.
+///
+/// `connect_timeout` bounds the TCP connect and the TLS handshake of every
+/// connect the channel makes, including its reconnects.
 pub(crate) fn endpoint(
     address: &str,
     tls: Option<ClientTlsConfig>,
+    connect_timeout: Option<Duration>,
 ) -> Result<Endpoint, DurableTaskError> {
     const USER_AGENT: &str = concat!("dapr-durabletask/rust/", env!("CARGO_PKG_VERSION"));
 
-    let endpoint = Endpoint::from_shared(address.to_string())
+    let mut endpoint = Endpoint::from_shared(address.to_string())
         .map_err(|e| DurableTaskError::InvalidAddress(error_chain(&e)))?
         .user_agent(USER_AGENT)
         .map_err(|e| DurableTaskError::InvalidAddress(error_chain(&e)))?;
-    let tls = tls.or_else(|| {
-        (endpoint.uri().scheme_str() == Some("https"))
-            .then(|| ClientTlsConfig::new().with_native_roots())
-    });
+    let https = endpoint.uri().scheme_str() == Some("https");
+    if tls.is_some() && !https {
+        return Err(DurableTaskError::InvalidAddress(format!(
+            "TLS is configured but {address} is not an https:// address"
+        )));
+    }
+    let mut tls = tls.or_else(|| https.then(|| ClientTlsConfig::new().with_native_roots()));
+    if let Some(timeout) = connect_timeout {
+        endpoint = endpoint.connect_timeout(timeout);
+        tls = tls.map(|tls| tls.timeout(timeout));
+    }
     match tls {
         Some(tls) => endpoint.tls_config(tls).map_err(|e| {
             DurableTaskError::ConnectionFailed(format!(
@@ -272,6 +285,21 @@ mod tests {
         assert_eq!(header, "secret-token");
         assert!(header.is_sensitive());
         assert!(!format!("{request:?}").contains("secret-token"));
+    }
+
+    // tonic ignores TLS settings for an address that is not https and
+    // connects in plaintext, so `endpoint` must refuse the pair.
+    #[test]
+    fn endpoint_with_tls_requires_https() {
+        for address in ["http://127.0.0.1:4001", "127.0.0.1:4001"] {
+            let err = endpoint(address, Some(ClientTlsConfig::new()), None).unwrap_err();
+            assert!(
+                matches!(&err, DurableTaskError::InvalidAddress(msg) if msg.contains("not an https://")),
+                "{address}: {err}"
+            );
+        }
+        endpoint("https://127.0.0.1:4001", Some(ClientTlsConfig::new()), None).unwrap();
+        endpoint("http://127.0.0.1:4001", None, None).unwrap();
     }
 
     #[test]
