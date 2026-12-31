@@ -65,6 +65,13 @@ pub struct ChildCompletionAttestation {
     /// HistorySignature.signature.
     #[prost(bytes = "vec", tag = "2")]
     pub signature: ::prost::alloc::vec::Vec<u8>,
+    /// Algorithm that produced `signature`. Same rules as
+    /// HistorySignature.algorithm: set by the signer from its certificate's
+    /// key type, rejected by verifiers when set and different from that key
+    /// type, unset on attestations written before this field existed. Not
+    /// covered by the signature.
+    #[prost(enumeration = "SignatureAlgorithm", tag = "3")]
+    pub algorithm: i32,
 }
 /// Inner signed payload for an activity completion attestation. Activities
 /// have no signed history chain of their own (unlike child workflows), so
@@ -121,6 +128,10 @@ pub struct ActivityCompletionAttestation {
     /// Cryptographic signature over sha256(payload).
     #[prost(bytes = "vec", tag = "2")]
     pub signature: ::prost::alloc::vec::Vec<u8>,
+    /// Algorithm that produced `signature`. See
+    /// ChildCompletionAttestation.algorithm.
+    #[prost(enumeration = "SignatureAlgorithm", tag = "3")]
+    pub algorithm: i32,
 }
 /// A foreign signer's X.509 certificate; one belonging to another workflow
 /// instance or activity executor whose attestations this workflow has
@@ -147,6 +158,59 @@ pub struct ExternalSigningCertificate {
     /// X.509 chain, leaf first, intermediates concatenated.
     #[prost(bytes = "vec", tag = "2")]
     pub certificate: ::prost::alloc::vec::Vec<u8>,
+}
+/// Algorithm that produced a signature in HistorySignature (see
+/// backend_service.proto) or in an attestation wrapper. The value must agree
+/// with the key type of the signer's leaf certificate. In every case the
+/// message handed to the algorithm is the 32-byte SHA-256 signature input.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum SignatureAlgorithm {
+    /// Not recorded (signatures written before this field existed). The
+    /// algorithm is the one implied by the certificate's key type.
+    Unspecified = 0,
+    /// Pure Ed25519 (RFC 8032) over the input.
+    Ed25519 = 1,
+    /// ECDSA with the input used directly as the message hash; signature is
+    /// ASN.1 DER SEQUENCE { r INTEGER, s INTEGER }.
+    EcdsaSha256Asn1 = 2,
+    /// RSASSA-PKCS1-v1_5 with the input used directly as the SHA-256 digest.
+    RsaPkcs1v15Sha256 = 3,
+    /// Pure ML-DSA-65 (FIPS 204, not HashML-DSA) with the input as the
+    /// message and an empty context string; 3309 bytes.
+    Mldsa65 = 4,
+    /// Pure ML-DSA-87 (FIPS 204, not HashML-DSA) with the input as the
+    /// message and an empty context string; 4627 bytes.
+    Mldsa87 = 5,
+}
+impl SignatureAlgorithm {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "SIGNATURE_ALGORITHM_UNSPECIFIED",
+            Self::Ed25519 => "SIGNATURE_ALGORITHM_ED25519",
+            Self::EcdsaSha256Asn1 => "SIGNATURE_ALGORITHM_ECDSA_SHA256_ASN1",
+            Self::RsaPkcs1v15Sha256 => "SIGNATURE_ALGORITHM_RSA_PKCS1V15_SHA256",
+            Self::Mldsa65 => "SIGNATURE_ALGORITHM_MLDSA65",
+            Self::Mldsa87 => "SIGNATURE_ALGORITHM_MLDSA87",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "SIGNATURE_ALGORITHM_UNSPECIFIED" => Some(Self::Unspecified),
+            "SIGNATURE_ALGORITHM_ED25519" => Some(Self::Ed25519),
+            "SIGNATURE_ALGORITHM_ECDSA_SHA256_ASN1" => Some(Self::EcdsaSha256Asn1),
+            "SIGNATURE_ALGORITHM_RSA_PKCS1V15_SHA256" => Some(Self::RsaPkcs1v15Sha256),
+            "SIGNATURE_ALGORITHM_MLDSA65" => Some(Self::Mldsa65),
+            "SIGNATURE_ALGORITHM_MLDSA87" => Some(Self::Mldsa87),
+            _ => None,
+        }
+    }
 }
 /// Terminal state of a child workflow at the moment of attestation.
 #[allow(clippy::all)]
@@ -235,9 +299,6 @@ pub struct WorkflowOrdering {
 pub struct Priority {
     #[prost(enumeration = "PriorityLevel", optional, tag = "1")]
     pub priority_level: ::core::option::Option<i32>,
-    /// fairnessWeight is 1 to 1000.
-    #[prost(uint32, optional, tag = "2")]
-    pub fairness_weight: ::core::option::Option<u32>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -658,6 +719,9 @@ pub struct TaskScheduledEvent {
     /// scope after the action has been discarded.
     #[prost(enumeration = "HistoryPropagationScope", optional, tag = "7")]
     pub history_propagation_scope: ::core::option::Option<i32>,
+    /// The caller's priority for this activity. Unset inherits the workflow's.
+    #[prost(message, optional, tag = "8")]
+    pub priority: ::core::option::Option<Priority>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -701,7 +765,7 @@ pub struct TaskFailedEvent {
     pub signer_certificate: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
 }
 #[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ChildWorkflowInstanceCreatedEvent {
     #[prost(string, tag = "1")]
     pub instance_id: ::prost::alloc::string::String,
@@ -729,6 +793,17 @@ pub struct ChildWorkflowInstanceCreatedEvent {
     /// event's own instanceId.
     #[prost(message, optional, tag = "8")]
     pub retry_parent_instance_info: ::core::option::Option<RetryParentInstanceInfo>,
+    /// Tags the child workflow was started with: the calling workflow's tags
+    /// that CreateChildWorkflowAction.inheritedTags named. Persisted on the
+    /// event so rerun can re-issue the child with the same tags.
+    #[prost(map = "string, string", tag = "9")]
+    pub tags: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
+    /// The caller's priority for the child. Unset inherits the parent's.
+    #[prost(message, optional, tag = "10")]
+    pub priority: ::core::option::Option<Priority>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -790,6 +865,9 @@ pub struct DetachedWorkflowInstanceCreatedEvent {
     /// CreateDetachedWorkflowAction.version. Absent when the action set none.
     #[prost(message, optional, tag = "3")]
     pub version: ::core::option::Option<::prost::alloc::string::String>,
+    /// The caller's priority, copied from CreateDetachedWorkflowAction.priority.
+    #[prost(message, optional, tag = "4")]
+    pub priority: ::core::option::Option<Priority>,
 }
 /// Indicates the timer was created by a createTimer call with no special origin.
 #[allow(clippy::all)]
@@ -1043,6 +1121,9 @@ pub struct ScheduleTaskAction {
     /// History propagation scope. Absent/SCOPE_NONE = no propagation.
     #[prost(enumeration = "HistoryPropagationScope", optional, tag = "6")]
     pub history_propagation_scope: ::core::option::Option<i32>,
+    /// The caller's priority for this activity. Unset inherits the workflow's.
+    #[prost(message, optional, tag = "7")]
+    pub priority: ::core::option::Option<Priority>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -1066,6 +1147,16 @@ pub struct CreateChildWorkflowAction {
     /// otherwise on the created instance's own instanceId.
     #[prost(message, optional, tag = "7")]
     pub retry_parent_instance_info: ::core::option::Option<RetryParentInstanceInfo>,
+    /// Names tags of the calling workflow's ExecutionStartedEvent that the
+    /// child's ExecutionStartedEvent carries too, with the caller's values. A
+    /// name the caller has no tag for is skipped. Without it the child starts
+    /// with no tags. The runtime records the tags it copied on the resulting
+    /// ChildWorkflowInstanceCreatedEvent.
+    #[prost(string, repeated, tag = "8")]
+    pub inherited_tags: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// The caller's priority for the child. Unset inherits the parent's.
+    #[prost(message, optional, tag = "9")]
+    pub priority: ::core::option::Option<Priority>,
 }
 /// CreateDetachedWorkflowAction creates a new, detached workflow instance from
 /// a running workflow. Mirrors the fields of CreateInstanceRequest (the client
@@ -1105,6 +1196,9 @@ pub struct CreateDetachedWorkflowAction {
     >,
     #[prost(message, optional, tag = "8")]
     pub parent_trace_context: ::core::option::Option<TraceContext>,
+    /// The caller's priority for the detached workflow. Unset inherits nothing.
+    #[prost(message, optional, tag = "10")]
+    pub priority: ::core::option::Option<Priority>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
